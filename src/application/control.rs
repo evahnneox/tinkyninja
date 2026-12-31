@@ -54,30 +54,3 @@ impl Control {
         }
     }
 }
-
-/// Sube la precisión del temporizador de Windows a 1 ms solo mientras existe.
-pub struct TimerResolution;
-
-impl TimerResolution {
-    pub fn new() -> Self {
-        unsafe { windows::Win32::Media::timeBeginPeriod(1) };
-        TimerResolution
-    }
-}
-
-impl Drop for TimerResolution {
-    fn drop(&mut self) {
-        unsafe { windows::Win32::Media::timeEndPeriod(1) };
-    }
-}
-
-/// "1 h 02 min 03 s" compacto para la interfaz.
-pub fn format_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    let ms = d.subsec_millis();
-    match (s / 3600, (s / 60) % 60, s % 60) {
-        (0, 0, sec) => format!("{sec}.{:01} s", ms / 100),
-        (0, m, sec) => format!("{m} min {sec:02} s"),
-        (h, m, sec) => format!("{h} h {m:02} min {sec:02} s"),
-    }
-}

@@ -2,12 +2,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tinkyninja::autoclicker::config::{ClickType, ClickerConfig, Position, RunMode};
-use tinkyninja::config::settings::Settings;
-use tinkyninja::input::mouse::MouseButton;
-use tinkyninja::recorder::events::{Event, EventKind, Macro};
-use tinkyninja::recorder::serialization;
-use tinkyninja::utils::Control;
+use tinkyninja::adapters::storage::macros::JsonMacros;
+use tinkyninja::application::control::Control;
+use tinkyninja::application::ports::MacroRepository;
+use tinkyninja::domain::clicker::{ClickType, ClickerConfig, Position, RunMode};
+use tinkyninja::domain::hotkeys::{Action, Hotkey};
+use tinkyninja::domain::input::MouseButton;
+use tinkyninja::domain::macros::{validate, Event, EventKind, Macro};
+use tinkyninja::domain::settings::Settings;
 
 fn sample() -> Macro {
     Macro::new(
@@ -16,6 +18,7 @@ fn sample() -> Macro {
             Event { t_ms: 0, kind: EventKind::MouseMove { x: 10, y: 20 } },
             Event { t_ms: 15, kind: EventKind::MouseDown { button: MouseButton::Left, x: 10, y: 20 } },
             Event { t_ms: 40, kind: EventKind::KeyDown { vk: 0x41, scan: 30, extended: false } },
+            Event { t_ms: 60, kind: EventKind::MouseWheel { delta: -120, x: 10, y: 20 } },
         ],
     )
 }
@@ -25,21 +28,27 @@ fn macro_save_load_rename_delete() {
     let dir = std::env::temp_dir().join(format!("tinkyninja-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let m = sample();
-    assert_eq!(m.duration_ms, 40);
+    assert_eq!(m.duration_ms, 60);
 
-    let path = serialization::save(&dir, &m).unwrap();
-    assert_eq!(serialization::load(&path).unwrap(), m);
-    assert!(serialization::save(&dir, &m).is_err(), "no debe sobrescribir");
+    let path = JsonMacros.save(&dir, &m).unwrap();
+    assert_eq!(JsonMacros.load(&path).unwrap(), m);
+    assert!(JsonMacros.save(&dir, &m).is_err(), "no debe sobrescribir");
 
-    let renamed = serialization::rename(&path, "Otra/../nombre").unwrap();
+    let renamed = JsonMacros.rename(&path, "Otra/../nombre").unwrap();
     assert!(!path.exists());
     assert_eq!(renamed.parent(), Some(dir.as_path()), "el nombre no puede salir de la carpeta");
-    let list = serialization::list(&dir);
+    let list = JsonMacros.list(&dir);
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].events, 3);
+    assert_eq!(list[0].events, 4);
 
-    serialization::delete(&renamed).unwrap();
-    assert!(serialization::list(&dir).is_empty());
+    let recased = JsonMacros.rename(&renamed, "OTRA/../nombre").unwrap();
+    assert_eq!(JsonMacros.load(&recased).unwrap().name, "OTRA/../nombre", "cambiar solo mayúsculas no pierde la macro");
+    let reserved = JsonMacros.rename(&recased, "nul").unwrap();
+    assert_eq!(reserved.file_name().unwrap(), "_nul.json");
+    let renamed = JsonMacros.rename(&reserved, "Final").unwrap();
+
+    JsonMacros.delete(&renamed).unwrap();
+    assert!(JsonMacros.list(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -47,10 +56,10 @@ fn macro_save_load_rename_delete() {
 fn rejects_future_or_unordered_macros() {
     let mut m = sample();
     m.format_version = 99;
-    assert!(serialization::validate(m).is_err());
+    assert!(validate(m).is_err());
     let mut m = sample();
     m.events.swap(0, 2);
-    assert!(serialization::validate(m).is_err());
+    assert!(validate(m).is_err());
 }
 
 #[test]
@@ -69,6 +78,17 @@ fn clicker_interval_and_validation() {
     c.set_interval_ms(0);
     c.click = ClickType::Single;
     assert!(c.validate(1).is_err());
+}
+
+#[test]
+fn hotkeys_detect_duplicates_and_blocked_typing() {
+    let s = Settings::default();
+    assert_eq!(s.hotkeys.owner(Hotkey::key(0x75)), Some(Action::ToggleClicker));
+    assert_eq!(s.hotkeys.owner(Hotkey { ctrl: true, ..Hotkey::key(0x75) }), None, "con Ctrl es otra combinación");
+    assert!(Hotkey::key(0x41).blocks_typing());
+    assert!(Hotkey { shift: true, ..Hotkey::key(0x41) }.blocks_typing());
+    assert!(!Hotkey { ctrl: true, ..Hotkey::key(0x41) }.blocks_typing());
+    assert!(!Hotkey::key(0x75).blocks_typing());
 }
 
 #[test]

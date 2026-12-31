@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::input::mouse::MouseButton;
+use crate::domain::input::MouseButton;
 
 /// Versión actual del formato JSON de las macros.
 pub const FORMAT_VERSION: u32 = 1;
@@ -12,6 +12,8 @@ pub enum EventKind {
     MouseMove { x: i32, y: i32 },
     MouseDown { button: MouseButton, x: i32, y: i32 },
     MouseUp { button: MouseButton, x: i32, y: i32 },
+    /// `delta` positivo es scroll arriba y negativo, abajo; una muesca son 120.
+    MouseWheel { delta: i32, x: i32, y: i32 },
     KeyDown { vk: u16, scan: u16, extended: bool },
     KeyUp { vk: u16, scan: u16, extended: bool },
 }
@@ -44,4 +46,18 @@ impl Macro {
             events,
         }
     }
+}
+
+/// Comprueba la versión y la coherencia; aquí irán las migraciones de versiones antiguas.
+pub fn validate(mut m: Macro) -> Result<Macro, String> {
+    match m.format_version {
+        1 => {}
+        v if v > FORMAT_VERSION => return Err(format!("La macro usa el formato v{v}, más nuevo que esta versión de la app")),
+        v => return Err(format!("Versión de formato desconocida: {v}")),
+    }
+    if m.events.windows(2).any(|w| w[1].t_ms < w[0].t_ms) {
+        return Err("Los eventos no están en orden temporal".into());
+    }
+    m.duration_ms = m.events.last().map(|e| e.t_ms).unwrap_or(0);
+    Ok(m)
 }

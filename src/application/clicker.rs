@@ -1,17 +1,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::config::{ClickType, ClickerConfig, Position, RunMode};
-use crate::input::mouse;
-use crate::utils::{Control, TimerResolution};
+use super::control::Control;
+use super::ports::InputDevice;
+use crate::domain::clicker::{ClickType, ClickerConfig, Position, RunMode};
 
 /// Bucle del autoclicker. Corre en su propio hilo hasta terminar o hasta `ctl.stop()`.
-pub fn run(cfg: &ClickerConfig, ctl: &Control, clicks: &AtomicU64) {
-    let _res = TimerResolution::new();
+pub fn run(cfg: &ClickerConfig, input: &dyn InputDevice, ctl: &Control, clicks: &AtomicU64) {
+    let _res = input.precise_timing();
     let interval = cfg.interval();
     let start = Instant::now();
     let end = match cfg.mode {
-        RunMode::Duration(secs) => Some(start + Duration::from_secs(secs)),
+        RunMode::Duration(secs) => start.checked_add(Duration::from_secs(secs)),
         _ => None,
     };
     let mut next = start;
@@ -22,18 +22,18 @@ pub fn run(cfg: &ClickerConfig, ctl: &Control, clicks: &AtomicU64) {
             }
         }
         if let Position::Fixed { x, y } = cfg.position {
-            mouse::move_to(x, y);
+            input.move_to(x, y);
         }
         match cfg.click {
-            ClickType::Single => mouse::click(cfg.button),
+            ClickType::Single => input.click(cfg.button),
             ClickType::Double => {
-                mouse::click(cfg.button);
-                mouse::click(cfg.button);
+                input.click(cfg.button);
+                input.click(cfg.button);
             }
             ClickType::Hold(ms) => {
-                mouse::button(cfg.button, true);
+                input.button(cfg.button, true);
                 let stopped = ctl.wait_until(Instant::now() + Duration::from_millis(ms)).is_none();
-                mouse::button(cfg.button, false);
+                input.button(cfg.button, false);
                 if stopped {
                     break;
                 }

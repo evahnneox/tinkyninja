@@ -1,37 +1,18 @@
-use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{send, SYNTHETIC_TAG};
+use crate::domain::input::MouseButton;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MouseButton {
-    #[default]
-    Left,
-    Right,
-    Middle,
-}
-
-impl MouseButton {
-    pub fn label(self) -> &'static str {
-        match self {
-            MouseButton::Left => "Izquierdo",
-            MouseButton::Right => "Derecho",
-            MouseButton::Middle => "Central",
-        }
-    }
-}
-
-fn input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32) -> INPUT {
+fn input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx,
                 dy,
-                mouseData: 0,
+                mouseData: data,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: SYNTHETIC_TAG,
@@ -41,6 +22,13 @@ fn input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32) -> INPUT {
 }
 
 fn button_input(b: MouseButton, down: bool) -> INPUT {
+    // SendInput habla de botones físicos: con el ratón configurado para zurdos hay que cruzarlos.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let b = match b {
+        MouseButton::Left if swapped => MouseButton::Right,
+        MouseButton::Right if swapped => MouseButton::Left,
+        b => b,
+    };
     let flags = match (b, down) {
         (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
         (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
@@ -49,7 +37,7 @@ fn button_input(b: MouseButton, down: bool) -> INPUT {
         (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
         (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
     };
-    input(flags, 0, 0)
+    input(flags, 0, 0, 0)
 }
 
 pub fn button(b: MouseButton, down: bool) {
@@ -58,6 +46,11 @@ pub fn button(b: MouseButton, down: bool) {
 
 pub fn click(b: MouseButton) {
     send(&[button_input(b, true), button_input(b, false)]);
+}
+
+/// La API guarda el desplazamiento con signo en un campo `u32`.
+pub fn scroll(delta: i32) {
+    send(&[input(MOUSEEVENTF_WHEEL, 0, 0, delta as u32)]);
 }
 
 /// Mueve el cursor a coordenadas de pantalla (escritorio virtual, varios monitores).
@@ -75,6 +68,7 @@ pub fn move_to(x: i32, y: i32) {
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         norm(x, vx, vw),
         norm(y, vy, vh),
+        0,
     )]);
 }
 

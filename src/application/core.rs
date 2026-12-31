@@ -1,24 +1,25 @@
 //! Estado central sin interfaz: lo usan tanto la ventana como el hilo de hotkeys.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::autoclicker::engine;
-use crate::config::settings::Settings;
-use crate::input::hotkeys::Action;
-use crate::recorder::capture::Capture;
-use crate::recorder::events::Macro;
-use crate::recorder::playback;
-use crate::utils::Control;
+use super::control::Control;
+use super::player::Progress;
+use super::ports::{Entry, Ports, RecordingSession};
+use super::{clicker, player};
+use crate::domain::hotkeys::Action;
+use crate::domain::macros::Macro;
+use crate::domain::settings::Settings;
 
 /// Solo puede haber una automatización a la vez.
 enum Job {
     Idle,
     Clicking { ctl: Arc<Control>, clicks: Arc<AtomicU64>, started: Instant, handle: JoinHandle<()> },
-    Recording { capture: Capture, started: Instant },
-    Playing { ctl: Arc<Control>, reps: Arc<AtomicU32>, started: Instant, handle: JoinHandle<()> },
+    Recording { capture: Box<dyn RecordingSession>, started: Instant },
+    Playing { ctl: Arc<Control>, progress: Arc<Progress>, started: Instant, handle: JoinHandle<()> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub struct Status {
     pub elapsed: Duration,
     pub clicks: u64,
     pub reps: u32,
+    /// Punto de la macro por el que va la reproducción.
+    pub position_ms: u64,
 }
 
 /// Pestaña elegida por última vez; decide qué inicia la hotkey "Iniciar".
@@ -52,11 +55,20 @@ pub struct Core {
     pub message: String,
     pub last_clicks: u64,
     job: Job,
+    ports: Ports,
 }
 
 impl Core {
-    pub fn new(settings: Settings) -> Self {
-        Core { settings, section: Section::Macro, current: None, message: "Listo".into(), last_clicks: 0, job: Job::Idle }
+    pub fn new(settings: Settings, ports: Ports) -> Self {
+        Core {
+            settings,
+            section: Section::Macro,
+            current: None,
+            message: "Listo".into(),
+            last_clicks: 0,
+            job: Job::Idle,
+            ports,
+        }
     }
 
     /// Detecta automatizaciones que terminaron solas.
@@ -72,21 +84,23 @@ impl Core {
 
     pub fn status(&self) -> Status {
         match &self.job {
-            Job::Idle => Status { activity: Activity::Idle, elapsed: Duration::ZERO, clicks: self.last_clicks, reps: 0 },
+            Job::Idle => Status { activity: Activity::Idle, elapsed: Duration::ZERO, clicks: self.last_clicks, reps: 0, position_ms: 0 },
             Job::Clicking { clicks, started, .. } => Status {
                 activity: Activity::Clicking,
                 elapsed: started.elapsed(),
                 clicks: clicks.load(Ordering::Relaxed),
                 reps: 0,
+                position_ms: 0,
             },
             Job::Recording { started, .. } => {
-                Status { activity: Activity::Recording, elapsed: started.elapsed(), clicks: 0, reps: 0 }
+                Status { activity: Activity::Recording, elapsed: started.elapsed(), clicks: 0, reps: 0, position_ms: 0 }
             }
-            Job::Playing { ctl, reps, started, .. } => Status {
+            Job::Playing { ctl, progress, started, .. } => Status {
                 activity: if ctl.is_paused() { Activity::Paused } else { Activity::Playing },
                 elapsed: started.elapsed(),
                 clicks: 0,
-                reps: reps.load(Ordering::Relaxed),
+                reps: progress.reps.load(Ordering::Relaxed),
+                position_ms: progress.position_ms.load(Ordering::Relaxed),
             },
         }
     }
@@ -136,11 +150,11 @@ impl Core {
             self.message = e;
             return;
         }
-        let _ = self.settings.save();
+        let _ = self.ports.settings.save(&self.settings);
         let ctl = Arc::new(Control::default());
         let clicks = Arc::new(AtomicU64::new(0));
-        let (c, n) = (ctl.clone(), clicks.clone());
-        let handle = thread::spawn(move || engine::run(&cfg, &c, &n));
+        let (input, c, n) = (self.ports.input.clone(), ctl.clone(), clicks.clone());
+        let handle = thread::spawn(move || clicker::run(&cfg, &*input, &c, &n));
         self.job = Job::Clicking { ctl, clicks, started: Instant::now(), handle };
         self.message = "Autoclicker en marcha".into();
     }
@@ -149,8 +163,8 @@ impl Core {
         if self.busy() {
             return;
         }
-        let ignore = self.settings.hotkeys.bindings().iter().map(|(_, h)| h.key).collect();
-        match Capture::start(ignore) {
+        let hotkeys = self.settings.hotkeys.bindings().into_iter().map(|(_, h)| h).collect();
+        match self.ports.recorder.start(hotkeys) {
             Ok(capture) => {
                 self.job = Job::Recording { capture, started: Instant::now() };
                 self.message = "Grabando…".into();
@@ -183,12 +197,12 @@ impl Core {
             self.message = e;
             return;
         }
-        let _ = self.settings.save();
+        let _ = self.ports.settings.save(&self.settings);
         let ctl = Arc::new(Control::default());
-        let reps = Arc::new(AtomicU32::new(0));
-        let (c, r) = (ctl.clone(), reps.clone());
-        let handle = thread::spawn(move || playback::play(&m, opts, &c, &r));
-        self.job = Job::Playing { ctl, reps, started: Instant::now(), handle };
+        let progress = Arc::new(Progress::default());
+        let (input, c, r) = (self.ports.input.clone(), ctl.clone(), progress.clone());
+        let handle = thread::spawn(move || player::play(&m, opts, &*input, &c, &r));
+        self.job = Job::Playing { ctl, progress, started: Instant::now(), handle };
         self.message = "Reproduciendo".into();
     }
 
@@ -209,6 +223,65 @@ impl Core {
         } else {
             self.finish_job("Detenido");
         }
+    }
+
+    pub fn cursor_pos(&self) -> (i32, i32) {
+        self.ports.input.cursor_pos()
+    }
+
+    pub fn save_settings(&mut self) {
+        self.message = match self.ports.settings.save(&self.settings) {
+            Ok(()) => "Ajustes guardados".into(),
+            Err(e) => e,
+        };
+    }
+
+    pub fn library(&self) -> Vec<Entry> {
+        self.ports.macros.list(&self.settings.storage_dir)
+    }
+
+    /// Guarda la macro actual con ese nombre. Devuelve si se pudo.
+    pub fn save_macro(&mut self, name: &str) -> bool {
+        let Some(m) = &self.current else {
+            return false;
+        };
+        let mut m = (**m).clone();
+        m.name = name.trim().to_string();
+        match self.ports.macros.save(&self.settings.storage_dir, &m) {
+            Ok(_) => {
+                self.message = format!("Guardada \"{}\"", m.name);
+                self.current = Some(Arc::new(m));
+                true
+            }
+            Err(e) => {
+                self.message = e;
+                false
+            }
+        }
+    }
+
+    pub fn load_macro(&mut self, path: &Path) {
+        match self.ports.macros.load(path) {
+            Ok(m) => {
+                self.message = format!("Cargada \"{}\"", m.name);
+                self.current = Some(Arc::new(m));
+            }
+            Err(e) => self.message = e,
+        }
+    }
+
+    pub fn rename_macro(&mut self, path: &Path, name: &str) {
+        self.message = match self.ports.macros.rename(path, name) {
+            Ok(_) => "Macro renombrada".into(),
+            Err(e) => e,
+        };
+    }
+
+    pub fn delete_macro(&mut self, e: &Entry) {
+        self.message = match self.ports.macros.delete(&e.path) {
+            Ok(()) => format!("Eliminada \"{}\"", e.name),
+            Err(err) => err,
+        };
     }
 
     fn finish_job(&mut self, msg: &str) {

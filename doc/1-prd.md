@@ -50,6 +50,7 @@ Registrar:
 - Clic izquierdo.
 - Clic derecho.
 - Clic central.
+- Rueda del ratón (scroll arriba y abajo).
 - Pulsación de teclas.
 - Liberación de teclas.
 - Intervalos temporales entre eventos.
@@ -242,42 +243,40 @@ Controles visibles:
 
 # 5. Arquitectura del proyecto
 
-Separar responsabilidades mediante módulos.
+Arquitectura hexagonal (puertos y adaptadores). Las dependencias van siempre hacia dentro: `adapters` usa `application`, y esta usa `domain`.
 
-Estructura propuesta:
+- **domain:** tipos y reglas (macros, autoclicker, hotkeys, configuración). No conoce Windows, archivos ni interfaz.
+- **application:** casos de uso y puertos, es decir, los traits que describen lo que necesita del exterior.
+- **adapters:** implementación de los puertos (Windows y archivos) y la interfaz gráfica.
+- **main.rs:** elige los adaptadores y los conecta.
 
+Estructura:
+
+```
 tinkyninja/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs
-│   ├── app.rs
-│   ├── ui/
-│   │   ├── mod.rs
-│   │   ├── main_window.rs
-│   │   ├── recorder_view.rs
-│   │   ├── autoclicker_view.rs
-│   │   └── settings_view.rs
-│   ├── recorder/
-│   │   ├── mod.rs
-│   │   ├── capture.rs
-│   │   ├── events.rs
+│   ├── lib.rs
+│   ├── domain/
+│   │   ├── clicker.rs
+│   │   ├── hotkeys.rs
+│   │   ├── input.rs
+│   │   ├── macros.rs
 │   │   ├── playback.rs
-│   │   └── serialization.rs
-│   ├── autoclicker/
-│   │   ├── mod.rs
-│   │   ├── engine.rs
-│   │   └── config.rs
-│   ├── input/
-│   │   ├── mod.rs
-│   │   ├── keyboard.rs
-│   │   ├── mouse.rs
-│   │   └── hotkeys.rs
-│   ├── config/
-│   │   ├── mod.rs
 │   │   └── settings.rs
-│   └── utils/
-│       └── mod.rs
+│   ├── application/
+│   │   ├── ports.rs
+│   │   ├── core.rs
+│   │   ├── clicker.rs
+│   │   ├── player.rs
+│   │   └── control.rs
+│   └── adapters/
+│       ├── windows/   (captura, ratón, teclado, hotkeys)
+│       ├── storage/   (macros en JSON, configuración en TOML)
+│       └── ui/        (ventana y pestañas con egui)
 └── tests/
+```
 
 La arquitectura debe mantener separadas la interfaz, la captura de eventos y la ejecución de automatizaciones.
 
@@ -378,7 +377,7 @@ El MVP se considerará funcional cuando:
 3. Se pueda seleccionar el botón del ratón.
 4. Se pueda seleccionar entre posición actual y posición fija.
 5. Se puedan establecer cantidades de clics.
-6. Se puedan grabar movimientos, clics y pulsaciones de teclado.
+6. Se puedan grabar movimientos, clics, scroll y pulsaciones de teclado.
 7. Se puedan reproducir las grabaciones respetando sus tiempos.
 8. Se puedan repetir macros.
 9. Se puedan guardar y cargar macros.

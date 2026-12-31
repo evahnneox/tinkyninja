@@ -2,28 +2,60 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::events::{Event, EventKind};
-use crate::input::mouse::MouseButton;
-use crate::input::SYNTHETIC_TAG;
+use super::hotkeys::is_down;
+use super::SYNTHETIC_TAG;
+use crate::application::ports::RecordingSession;
+use crate::domain::hotkeys::Hotkey;
+use crate::domain::input::MouseButton;
+use crate::domain::macros::{Event, EventKind};
 
 struct Sink {
     tx: Sender<Event>,
     start: Instant,
-    ignore_vks: Vec<u32>,
+    hotkeys: Vec<Hotkey>,
+    /// Lo pulsado durante la grabación: si se pulsó antes o no se grabó, tampoco se graba al soltarlo.
+    buttons: Vec<MouseButton>,
+    keys: Vec<u16>,
 }
 
 // Los hooks de Windows son funciones libres: el destino de los eventos va en un global.
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
-fn push(kind: EventKind) {
-    if let Some(s) = SINK.lock().unwrap().as_ref() {
-        let _ = s.tx.send(Event { t_ms: s.start.elapsed().as_millis() as u64, kind });
+impl Sink {
+    fn push(&mut self, kind: EventKind) {
+        match kind {
+            EventKind::MouseDown { button, .. } => self.buttons.push(button),
+            EventKind::MouseUp { button, .. } if !remove(&mut self.buttons, button) => return,
+            EventKind::KeyDown { vk, .. } if !self.keys.contains(&vk) => self.keys.push(vk),
+            EventKind::KeyUp { vk, .. } if !remove(&mut self.keys, vk) => return,
+            _ => {}
+        }
+        let _ = self.tx.send(Event { t_ms: self.start.elapsed().as_millis() as u64, kind });
     }
+}
+
+fn remove<T: PartialEq>(v: &mut Vec<T>, item: T) -> bool {
+    let len = v.len();
+    v.retain(|x| *x != item);
+    v.len() < len
+}
+
+/// El desplazamiento va con signo en los 16 bits altos.
+fn wheel_delta(mouse_data: u32) -> i32 {
+    (mouse_data >> 16) as i16 as i32
+}
+
+/// Los clics en la propia app (por ejemplo, en Detener) no forman parte de la macro.
+unsafe fn over_own_window(pt: POINT) -> bool {
+    let mut pid = 0;
+    GetWindowThreadProcessId(WindowFromPoint(pt), Some(&mut pid));
+    pid == GetCurrentProcessId()
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -39,27 +71,38 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                 WM_RBUTTONUP => Some(EventKind::MouseUp { button: MouseButton::Right, x, y }),
                 WM_MBUTTONDOWN => Some(EventKind::MouseDown { button: MouseButton::Middle, x, y }),
                 WM_MBUTTONUP => Some(EventKind::MouseUp { button: MouseButton::Middle, x, y }),
+                WM_MOUSEWHEEL => Some(EventKind::MouseWheel { delta: wheel_delta(info.mouseData), x, y }),
                 _ => None,
             };
-            if let Some(k) = kind {
-                push(k);
+            let starts_here = matches!(kind, Some(EventKind::MouseDown { .. } | EventKind::MouseWheel { .. }));
+            if let Some(kind) = kind.filter(|_| !(starts_here && over_own_window(info.pt))) {
+                if let Some(s) = SINK.lock().unwrap().as_mut() {
+                    s.push(kind);
+                }
             }
         }
     }
     CallNextHookEx(None, code, wp, lp)
 }
 
+/// Compara también los modificadores: con Ctrl+R como atajo, la R suelta sí se graba.
+fn is_hotkey(h: &Hotkey, vk: u32) -> bool {
+    h.key == vk && h.ctrl == is_down(VK_CONTROL) && h.alt == is_down(VK_MENU) && h.shift == is_down(VK_SHIFT)
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        let ignored = SINK.lock().unwrap().as_ref().is_some_and(|s| s.ignore_vks.contains(&info.vkCode));
-        if info.dwExtraInfo != SYNTHETIC_TAG && !ignored {
-            let (vk, scan) = (info.vkCode as u16, info.scanCode as u16);
-            let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
-            match wp.0 as u32 {
-                WM_KEYDOWN | WM_SYSKEYDOWN => push(EventKind::KeyDown { vk, scan, extended }),
-                WM_KEYUP | WM_SYSKEYUP => push(EventKind::KeyUp { vk, scan, extended }),
-                _ => {}
+        if info.dwExtraInfo != SYNTHETIC_TAG {
+            if let Some(s) = SINK.lock().unwrap().as_mut() {
+                let (vk, scan) = (info.vkCode as u16, info.scanCode as u16);
+                let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
+                match wp.0 as u32 {
+                    WM_KEYDOWN | WM_SYSKEYDOWN if s.hotkeys.iter().any(|h| is_hotkey(h, info.vkCode)) => {}
+                    WM_KEYDOWN | WM_SYSKEYDOWN => s.push(EventKind::KeyDown { vk, scan, extended }),
+                    WM_KEYUP | WM_SYSKEYUP => s.push(EventKind::KeyUp { vk, scan, extended }),
+                    _ => {}
+                }
             }
         }
     }
@@ -74,10 +117,9 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// `ignore_vks`: teclas de las hotkeys, para no grabar la pulsación que detiene la grabación.
-    pub fn start(ignore_vks: Vec<u32>) -> Result<Capture, String> {
+    pub fn start(hotkeys: Vec<Hotkey>) -> Result<Capture, String> {
         let (tx, rx) = mpsc::channel();
-        *SINK.lock().unwrap() = Some(Sink { tx, start: Instant::now(), ignore_vks });
+        *SINK.lock().unwrap() = Some(Sink { tx, start: Instant::now(), hotkeys, buttons: vec![], keys: vec![] });
         let (ready_tx, ready_rx) = mpsc::channel();
         let handle = thread::spawn(move || unsafe {
             let mut msg = MSG::default();
@@ -113,13 +155,26 @@ impl Capture {
             }
         }
     }
+}
 
-    pub fn stop(self) -> Vec<Event> {
+impl RecordingSession for Capture {
+    fn stop(self: Box<Self>) -> Vec<Event> {
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
         let _ = self.handle.join();
         *SINK.lock().unwrap() = None;
         self.rx.try_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_delta;
+
+    #[test]
+    fn wheel_delta_keeps_direction() {
+        assert_eq!(wheel_delta(0x0078_0000), 120);
+        assert_eq!(wheel_delta(0xFF88_0000), -120);
     }
 }
